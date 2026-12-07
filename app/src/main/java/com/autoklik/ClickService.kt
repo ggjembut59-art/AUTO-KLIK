@@ -3,6 +3,7 @@ package com.autoklik
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Path
@@ -12,24 +13,26 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.widget.LinearLayout
 import android.widget.TextView
 import java.util.Random
-import kotlin.math.hypot
 
 class ClickService : AccessibilityService() {
+    private class Pt(val v: TextView, val lp: WindowManager.LayoutParams)
+
     private val ui = Handler(Looper.getMainLooper())
     private val rnd = Random()
     private lateinit var wm: WindowManager
     private lateinit var prefs: SharedPreferences
-    private var trigger: TextView? = null
-    private var marker: View? = null
-    private var trigLp: WindowManager.LayoutParams? = null
-    private var markLp: WindowManager.LayoutParams? = null
+    private var bar: LinearLayout? = null
+    private var barLp: WindowManager.LayoutParams? = null
+    private var playBtn: TextView? = null
+    private val pts = mutableListOf<Pt>()
     private var running = false
-    private var done = 0
+    private var idx = 0
+    private var rounds = 0
 
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         ui.post { onPref(key) }
@@ -37,13 +40,20 @@ class ClickService : AccessibilityService() {
 
     private val loop = object : Runnable {
         override fun run() {
-            if (!running) return
-            tapOnce()
-            done++
-            val mode = prefs.getInt("mode", 1)
-            if (mode == 0 && done >= prefs.getInt("count", 10)) {
+            if (!running || pts.isEmpty()) {
                 stopLoop()
                 return
+            }
+            if (idx >= pts.size) idx = 0
+            tap(pts[idx])
+            idx++
+            if (idx >= pts.size) {
+                idx = 0
+                rounds++
+                if (prefs.getInt("mode", 1) == 0 && rounds >= prefs.getInt("count", 10)) {
+                    stopLoop()
+                    return
+                }
             }
             val dur = prefs.getInt("dur", 50)
             val gap = maxOf(prefs.getInt("interval", 200), dur + 20)
@@ -66,7 +76,6 @@ class ClickService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        stopLoop()
         hideUi()
         try { prefs.unregisterOnSharedPreferenceChangeListener(listener) } catch (e: Throwable) {}
         super.onDestroy()
@@ -79,7 +88,7 @@ class ClickService : AccessibilityService() {
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
 
-    private fun markFlags(): Int {
+    private fun pointFlags(): Int {
         val blocked = prefs.getBoolean("locked", false) || running
         return if (blocked) baseFlags() or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else baseFlags()
     }
@@ -88,103 +97,144 @@ class ClickService : AccessibilityService() {
         when (key) {
             "show" -> if (prefs.getBoolean("show", false)) showUi() else hideUi()
             "locked" -> applyLock()
-            "size" -> resizeTrigger()
+            "size" -> if (bar != null) {
+                hideUi()
+                showUi()
+            }
         }
     }
 
-    private fun showUi() {
-        if (trigger != null) return
-        val ring = dp(44)
-        val size = dp(prefs.getInt("size", 56))
-        val dm = resources.displayMetrics
+    private fun save() {
+        val s = pts.joinToString(";") { "${it.lp.x},${it.lp.y}" }
+        prefs.edit().putString("pts", s).apply()
+    }
 
-        val m = View(this).apply {
+    private fun addPoint(x: Int, y: Int) {
+        val d = dp(44)
+        val n = pts.size + 1
+        val v = TextView(this).apply {
+            text = n.toString()
+            gravity = Gravity.CENTER
+            textSize = 14f
+            setTextColor(Color.WHITE)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#33D4AF37"))
+                setColor(Color.parseColor("#66D4AF37"))
                 setStroke(dp(2), Color.parseColor("#D4AF37"))
             }
         }
-        val ml = WindowManager.LayoutParams(
-            ring, ring,
+        val lp = WindowManager.LayoutParams(
+            d, d,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            markFlags(), PixelFormat.TRANSLUCENT
+            pointFlags(), PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dm.widthPixels / 2 - ring / 2
-            y = dm.heightPixels / 2 - ring / 2
+            this.x = x
+            this.y = y
+        }
+        var sx = 0f
+        var sy = 0f
+        var ox = 0
+        var oy = 0
+        v.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y }
+                MotionEvent.ACTION_MOVE -> {
+                    lp.x = ox + (e.rawX - sx).toInt()
+                    lp.y = oy + (e.rawY - sy).toInt()
+                    try { wm.updateViewLayout(v, lp) } catch (t: Throwable) {}
+                }
+                MotionEvent.ACTION_UP -> save()
+            }
+            true
+        }
+        wm.addView(v, lp)
+        pts.add(Pt(v, lp))
+        save()
+    }
+
+    private fun removeLast() {
+        if (running || pts.isEmpty()) return
+        val p = pts.removeAt(pts.size - 1)
+        try { wm.removeView(p.v) } catch (e: Throwable) {}
+        save()
+    }
+
+    private fun item(t: String, color: Int): TextView = TextView(this).apply {
+        text = t
+        gravity = Gravity.CENTER
+        textSize = 20f
+        setTextColor(color)
+    }
+
+    private fun showUi() {
+        if (bar != null) return
+        val dm = resources.displayMetrics
+        val gold = Color.parseColor("#D4AF37")
+        val white = Color.WHITE
+        val btn = dp(prefs.getInt("size", 56)).coerceIn(dp(40), dp(64))
+
+        val b = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#EE171A21"))
+                cornerRadius = dp(28).toFloat()
+                setStroke(dp(1), Color.parseColor("#262A33"))
+            }
+        }
+        val bl = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            baseFlags(), PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(12)
+            y = dp(160)
         }
 
-        var mx = 0f
-        var my = 0f
-        var mox = 0
-        var moy = 0
-        m.setOnTouchListener { _, e ->
-            val l = markLp ?: return@setOnTouchListener false
+        val handle = item("☰", gold)
+        var hx = 0f
+        var hy = 0f
+        var hox = 0
+        var hoy = 0
+        handle.setOnTouchListener { _, e ->
+            val l = barLp ?: return@setOnTouchListener false
             when (e.action) {
-                MotionEvent.ACTION_DOWN -> { mx = e.rawX; my = e.rawY; mox = l.x; moy = l.y }
+                MotionEvent.ACTION_DOWN -> { hx = e.rawX; hy = e.rawY; hox = l.x; hoy = l.y }
                 MotionEvent.ACTION_MOVE -> {
-                    l.x = mox + (e.rawX - mx).toInt()
-                    l.y = moy + (e.rawY - my).toInt()
-                    wm.updateViewLayout(m, l)
+                    l.x = hox + (e.rawX - hx).toInt()
+                    l.y = hoy + (e.rawY - hy).toInt()
+                    try { wm.updateViewLayout(b, l) } catch (t: Throwable) {}
                 }
             }
             true
         }
 
-        val t = TextView(this).apply {
-            text = "▶"
-            gravity = Gravity.CENTER
-            textSize = 20f
-            setTextColor(Color.parseColor("#14161C"))
+        val play = item("▶", Color.parseColor("#14161C")).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#D4AF37"))
+                setColor(gold)
             }
         }
-        val tl = WindowManager.LayoutParams(
-            size, size,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            baseFlags(), PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = dp(16)
-            y = dp(200)
-        }
-
-        val slop = dp(8)
-        var tx = 0f
-        var ty = 0f
-        var tox = 0
-        var toy = 0
         var moved = false
-        t.setOnTouchListener { _, e ->
-            val l = trigLp ?: return@setOnTouchListener false
+        var px = 0f
+        var py = 0f
+        val slop = dp(10)
+        play.setOnTouchListener { _, e ->
             val mode = prefs.getInt("mode", 1)
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    tx = e.rawX; ty = e.rawY; tox = l.x; toy = l.y
-                    moved = false
+                    px = e.rawX; py = e.rawY; moved = false
                     if (mode == 1) startLoop()
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = e.rawX - tx
-                    val dy = e.rawY - ty
-                    if (!moved && hypot(dx, dy) > slop) {
-                        moved = true
-                        if (mode == 1) stopLoop()
-                    }
-                    if (moved) {
-                        l.x = tox + dx.toInt()
-                        l.y = toy + dy.toInt()
-                        wm.updateViewLayout(t, l)
-                    }
+                    if (Math.hypot((e.rawX - px).toDouble(), (e.rawY - py).toDouble()) > slop) moved = true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) {
-                        if (mode == 1) stopLoop()
-                        else if (running) stopLoop() else startLoop()
-                    }
+                    if (mode == 1) stopLoop()
+                    else if (running) stopLoop() else startLoop()
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     if (mode == 1) stopLoop()
@@ -193,45 +243,76 @@ class ClickService : AccessibilityService() {
             true
         }
 
-        wm.addView(m, ml)
-        wm.addView(t, tl)
-        marker = m
-        markLp = ml
-        trigger = t
-        trigLp = tl
+        val add = item("+", white).apply {
+            setOnClickListener {
+                if (!running) {
+                    val o = pts.size * dp(14)
+                    addPoint(dm.widthPixels / 2 - dp(22) + o, dm.heightPixels / 2 - dp(22) + o)
+                }
+            }
+        }
+        val del = item("−", white).apply { setOnClickListener { removeLast() } }
+        val set = item("⚙", white).apply {
+            setOnClickListener {
+                try {
+                    startActivity(Intent(this@ClickService, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e: Throwable) {}
+            }
+        }
+        val close = item("✕", Color.parseColor("#9AA0AB")).apply {
+            setOnClickListener { prefs.edit().putBoolean("show", false).apply() }
+        }
+
+        val small = dp(40)
+        b.addView(handle, LinearLayout.LayoutParams(small, small))
+        b.addView(play, LinearLayout.LayoutParams(btn, btn).apply { leftMargin = dp(4); rightMargin = dp(4) })
+        b.addView(add, LinearLayout.LayoutParams(small, small))
+        b.addView(del, LinearLayout.LayoutParams(small, small))
+        b.addView(set, LinearLayout.LayoutParams(small, small))
+        b.addView(close, LinearLayout.LayoutParams(small, small))
+
+        wm.addView(b, bl)
+        bar = b
+        barLp = bl
+        playBtn = play
+
+        val saved = prefs.getString("pts", "") ?: ""
+        val list = saved.split(";").filter { it.contains(",") }
+        if (list.isEmpty()) {
+            addPoint(dm.widthPixels / 2 - dp(22), dm.heightPixels / 2 - dp(22))
+        } else {
+            list.forEach {
+                val a = it.split(",")
+                val x = a[0].toIntOrNull() ?: 0
+                val y = a[1].toIntOrNull() ?: 0
+                addPoint(x, y)
+            }
+        }
     }
 
     private fun hideUi() {
         stopLoop()
-        marker?.let { try { wm.removeView(it) } catch (e: Throwable) {} }
-        trigger?.let { try { wm.removeView(it) } catch (e: Throwable) {} }
-        marker = null
-        markLp = null
-        trigger = null
-        trigLp = null
+        pts.forEach { try { wm.removeView(it.v) } catch (e: Throwable) {} }
+        pts.clear()
+        bar?.let { try { wm.removeView(it) } catch (e: Throwable) {} }
+        bar = null
+        barLp = null
+        playBtn = null
     }
 
     private fun applyLock() {
-        val m = marker ?: return
-        val l = markLp ?: return
-        l.flags = markFlags()
-        wm.updateViewLayout(m, l)
-    }
-
-    private fun resizeTrigger() {
-        val t = trigger ?: return
-        val l = trigLp ?: return
-        val s = dp(prefs.getInt("size", 56))
-        l.width = s
-        l.height = s
-        wm.updateViewLayout(t, l)
+        pts.forEach {
+            it.lp.flags = pointFlags()
+            try { wm.updateViewLayout(it.v, it.lp) } catch (e: Throwable) {}
+        }
     }
 
     private fun startLoop() {
-        if (running) return
+        if (running || pts.isEmpty()) return
         running = true
-        done = 0
-        trigger?.text = "■"
+        idx = 0
+        rounds = 0
+        playBtn?.text = "■"
         applyLock()
         ui.post(loop)
     }
@@ -239,24 +320,23 @@ class ClickService : AccessibilityService() {
     private fun stopLoop() {
         running = false
         ui.removeCallbacks(loop)
-        trigger?.text = "▶"
+        playBtn?.text = "▶"
         applyLock()
     }
 
-    private fun tapOnce() {
-        val m = marker ?: return
+    private fun tap(p: Pt) {
         val pos = IntArray(2)
-        m.getLocationOnScreen(pos)
-        var x = pos[0] + m.width / 2f
-        var y = pos[1] + m.height / 2f
+        p.v.getLocationOnScreen(pos)
+        var x = pos[0] + p.v.width / 2f
+        var y = pos[1] + p.v.height / 2f
         if (prefs.getBoolean("random", false)) {
             x += rnd.nextInt(17) - 8
             y += rnd.nextInt(17) - 8
         }
         val dur = maxOf(1, prefs.getInt("dur", 50)).toLong()
-        val p = Path().apply { moveTo(x, y) }
+        val path = Path().apply { moveTo(x, y) }
         val g = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(p, 0, dur))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, dur))
             .build()
         dispatchGesture(g, null, null)
     }
