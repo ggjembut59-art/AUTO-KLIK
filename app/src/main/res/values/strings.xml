@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Auto Klik</string>
+    <string name="service_desc">Layanan untuk melakukan ketukan otomatis di layar sesuai pengaturan yang kamu pilih.</string>
+</resources>
